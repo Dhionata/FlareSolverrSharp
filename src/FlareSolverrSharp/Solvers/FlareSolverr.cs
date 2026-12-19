@@ -1,19 +1,20 @@
 using System;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using FlareSolverrSharp.Exceptions;
 using FlareSolverrSharp.Types;
 using FlareSolverrSharp.Utilities;
-using Newtonsoft.Json;
 
 namespace FlareSolverrSharp.Solvers
 {
     public class FlareSolverr
     {
         private static readonly SemaphoreLocker Locker = new SemaphoreLocker();
-        private HttpClient _httpClient;
         private readonly Uri _flareSolverrUri;
 
         public int MaxTimeout = 60000;
@@ -25,13 +26,16 @@ namespace FlareSolverrSharp.Solvers
         {
             var apiUrl = flareSolverrApiUrl;
             if (!apiUrl.EndsWith("/"))
+            {
                 apiUrl += "/";
+            }
+
             _flareSolverrUri = new Uri(apiUrl + "v1");
         }
 
         public async Task<FlareSolverrResponse> Solve(HttpRequestMessage request, string sessionId = "")
         {
-            return await SendFlareSolverrRequest(GenerateFlareSolverrRequest(request, sessionId));
+            return await SendFlareSolverrRequest(await GenerateFlareSolverrRequest(request, sessionId));
         }
 
         public async Task<FlareSolverrResponse> CreateSession()
@@ -75,76 +79,76 @@ namespace FlareSolverrSharp.Solvers
             await Locker.LockAsync(async () =>
             {
                 HttpResponseMessage response;
-                try
+                using (var httpClient = new HttpClient())
                 {
-                    _httpClient = new HttpClient();
-                    // wait 5 more seconds to make sure we return the FlareSolverr timeout message
-                    _httpClient.Timeout = TimeSpan.FromMilliseconds(MaxTimeout + 5000);
-                    _httpClient.DefaultRequestHeaders.Add("X-Jackett-Concurrency", SemaphoreLocker.MaxConcurrency.ToString());
-                    response = await _httpClient.PostAsync(_flareSolverrUri, flareSolverrRequest);
-                }
-                catch (HttpRequestException e)
-                {
-                    throw new FlareSolverrException("Error connecting to FlareSolverr server: " + e);
-                }
-                catch (Exception e)
-                {
-                    throw new FlareSolverrException("Exception: " + e);
-                }
-                finally
-                {
-                    _httpClient.Dispose();
-                }
-
-                // Check for divergence and memory warnings reported by Byparr / FlareSolverr
-                CheckConcurrencyHeaders(response);
-
-                // Don't try parsing if FlareSolverr hasn't returned 200 or 500
-                if (response.StatusCode != HttpStatusCode.OK && response.StatusCode != HttpStatusCode.InternalServerError)
-                {
-                    throw new FlareSolverrException("HTTP StatusCode not 200 or 500. Status is :" + response.StatusCode);
-                }
-
-                var resContent = await response.Content.ReadAsStringAsync();
-                try
-                {
-                    result = JsonConvert.DeserializeObject<FlareSolverrResponse>(resContent);
-                }
-                catch (Exception)
-                {
-                    throw new FlareSolverrException("Error parsing response, check FlareSolverr. Response: " + resContent);
-                }
-
-                try
-                {
-                    Enum.TryParse(result.Status, true, out FlareSolverrStatusCode returnStatusCode);
-
-                    if (returnStatusCode.Equals(FlareSolverrStatusCode.ok))
+                    try
                     {
-                        return result;
+                        // wait 5 more seconds to make sure we return the FlareSolverr timeout message
+                        httpClient.Timeout = TimeSpan.FromMilliseconds(MaxTimeout + 5000);
+                        httpClient.DefaultRequestHeaders.Add("X-Jackett-Concurrency", SemaphoreLocker.MaxConcurrency.ToString());
+                        response = await httpClient.PostAsync(_flareSolverrUri, flareSolverrRequest);
+                    }
+                    catch (HttpRequestException ex)
+                    {
+                        throw new FlareSolverrException("Error connecting to FlareSolverr server: " + ex, ex);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new FlareSolverrException("Exception: " + ex, ex);
+                    }
+                }
+
+                using (response)
+                {
+                    // Check for divergence and memory warnings reported by Byparr / FlareSolverr
+                    CheckConcurrencyHeaders(response);
+
+                    // Don't try parsing if FlareSolverr hasn't returned 200 or 500
+                    if (response.StatusCode != HttpStatusCode.OK && response.StatusCode != HttpStatusCode.InternalServerError)
+                    {
+                        throw new FlareSolverrException("HTTP StatusCode not 200 or 500. Status is :" + response.StatusCode);
                     }
 
-                    if (returnStatusCode.Equals(FlareSolverrStatusCode.warning))
+                    try
                     {
-                        throw new FlareSolverrException(
-                            "FlareSolverr was able to process the request, but a captcha was detected. Message: "
-                            + result.Message);
+                        result = await response.Content.ReadFromJsonAsync<FlareSolverrResponse>();
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new FlareSolverrException("Error parsing response, check FlareSolverr. Response: " + await response.Content.ReadAsStringAsync(), ex);
                     }
 
-                    if (returnStatusCode.Equals(FlareSolverrStatusCode.error))
+                    try
                     {
-                        throw new FlareSolverrException(
-                            "FlareSolverr was unable to process the request, please check FlareSolverr logs. Message: "
-                            + result.Message);
-                    }
+                        Enum.TryParse(result.Status, true, out FlareSolverrStatusCode returnStatusCode);
 
-                    throw new FlareSolverrException("Unable to map FlareSolverr returned status code, received code: "
-                        + result.Status + ". Message: " + result.Message);
-                }
-                catch (ArgumentException)
-                {
-                    throw new FlareSolverrException("Error parsing status code, check FlareSolverr log. Status: "
+                        if (returnStatusCode.Equals(FlareSolverrStatusCode.ok))
+                        {
+                            return result;
+                        }
+
+                        if (returnStatusCode.Equals(FlareSolverrStatusCode.warning))
+                        {
+                            throw new FlareSolverrException(
+                                "FlareSolverr was able to process the request, but a captcha was detected. Message: "
+                                + result.Message);
+                        }
+
+                        if (returnStatusCode.Equals(FlareSolverrStatusCode.error))
+                        {
+                            throw new FlareSolverrException(
+                                "FlareSolverr was unable to process the request, please check FlareSolverr logs. Message: "
+                                + result.Message);
+                        }
+
+                        throw new FlareSolverrException("Unable to map FlareSolverr returned status code, received code: "
                             + result.Status + ". Message: " + result.Message);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        throw new FlareSolverrException("Error parsing status code, check FlareSolverr log. Status: "
+                                + result.Status + ". Message: " + result.Message, ex);
+                    }
                 }
             });
 
@@ -203,23 +207,25 @@ namespace FlareSolverrSharp.Solvers
 
         private HttpContent GetSolverRequestContent(FlareSolverrRequest request)
         {
-            var payload = JsonConvert.SerializeObject(request, new JsonSerializerSettings
+            var payload = JsonSerializer.Serialize(request, new JsonSerializerOptions
             {
-                NullValueHandling = NullValueHandling.Ignore
+                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             });
-            HttpContent content = new StringContent(payload, Encoding.UTF8, "application/json");
-            return content;
+
+            return new StringContent(payload, Encoding.UTF8, "application/json");
         }
 
-        private HttpContent GenerateFlareSolverrRequest(HttpRequestMessage request, string sessionId = "")
+        private async Task<HttpContent> GenerateFlareSolverrRequest(HttpRequestMessage request, string sessionId = "")
         {
             FlareSolverrRequest req;
             if (string.IsNullOrWhiteSpace(sessionId))
+            {
                 sessionId = null;
+            }
 
             var url = request.RequestUri.ToString();
 
-            FlareSolverrRequestProxy proxy = GetProxy();
+            var proxy = GetProxy();
 
             if (request.Method == HttpMethod.Get)
             {
@@ -235,14 +241,14 @@ namespace FlareSolverrSharp.Solvers
             else if (request.Method == HttpMethod.Post)
             {
                 // request.Content.GetType() doesn't work well when encoding != utf-8
-                var contentMediaType = request.Content.Headers.ContentType?.MediaType.ToLower() ?? "<null>";
+                var contentMediaType = request.Content.Headers.ContentType?.MediaType.ToLowerInvariant() ?? "<null>";
                 if (contentMediaType.Contains("application/x-www-form-urlencoded"))
                 {
                     req = new FlareSolverrRequestPost
                     {
                         Cmd = "request.post",
                         Url = url,
-                        PostData = request.Content.ReadAsStringAsync().Result,
+                        PostData = await request.Content.ReadAsStringAsync(),
                         MaxTimeout = MaxTimeout,
                         Proxy = proxy,
                         Session = sessionId
@@ -266,6 +272,5 @@ namespace FlareSolverrSharp.Solvers
 
             return GetSolverRequestContent(req);
         }
-
     }
 }

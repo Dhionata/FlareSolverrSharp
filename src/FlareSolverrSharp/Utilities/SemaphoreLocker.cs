@@ -8,6 +8,13 @@ namespace FlareSolverrSharp.Utilities
 {
     public class SemaphoreLocker
     {
+        private static readonly object SyncRoot = new object();
+        private static readonly Regex ConcurrencyRegex = new Regex(
+            @"""FlareSolverrMaxConcurrency""\s*:\s*(\d+)",
+            RegexOptions.Compiled);
+
+        private static DateTime _lastConfigWriteUtc = DateTime.MinValue;
+        private static int _cachedConfigConcurrency = 5;
         private static int _maxConcurrency = ResolveInitialConcurrency();
         private static bool _manuallySet = false;
         private static SemaphoreSlim _semaphore = new SemaphoreSlim(_maxConcurrency, _maxConcurrency);
@@ -28,8 +35,11 @@ namespace FlareSolverrSharp.Utilities
             }
             set
             {
-                _manuallySet = true;
-                SetMaxConcurrencyInternal(value);
+                lock (SyncRoot)
+                {
+                    _manuallySet = true;
+                    SetMaxConcurrencyInternal(value);
+                }
             }
         }
 
@@ -38,33 +48,43 @@ namespace FlareSolverrSharp.Utilities
 
         public static void SetMaxConcurrency(int concurrency)
         {
-            _manuallySet = true;
-            SetMaxConcurrencyInternal(concurrency);
+            lock (SyncRoot)
+            {
+                _manuallySet = true;
+                SetMaxConcurrencyInternal(concurrency);
+            }
         }
 
         private static void SetMaxConcurrencyInternal(int concurrency)
         {
-            if (concurrency < 1)
-                concurrency = 1;
-
-            if (_maxConcurrency == concurrency)
-                return;
-
-            _maxConcurrency = concurrency;
-            _semaphore = new SemaphoreSlim(concurrency, concurrency);
-
-            var warning = ConcurrencyAdvisor.GetMemoryWarning(concurrency);
-            if (!string.IsNullOrEmpty(warning))
+            lock (SyncRoot)
             {
-                Console.WriteLine(warning);
+                if (concurrency < 1)
+                    concurrency = 1;
+
+                if (_maxConcurrency == concurrency)
+                    return;
+
+                _maxConcurrency = concurrency;
+                _semaphore = new SemaphoreSlim(concurrency, concurrency);
+
+                var warning = ConcurrencyAdvisor.GetMemoryWarning(concurrency);
+                if (!string.IsNullOrEmpty(warning))
+                {
+                    Console.WriteLine(warning);
+                }
             }
         }
 
         public static void ResetToConfig()
         {
-            _manuallySet = false;
-            int configVal = ResolveInitialConcurrency();
-            SetMaxConcurrencyInternal(configVal);
+            lock (SyncRoot)
+            {
+                _manuallySet = false;
+                _lastConfigWriteUtc = DateTime.MinValue;
+                int configVal = ResolveInitialConcurrency();
+                SetMaxConcurrencyInternal(configVal);
+            }
         }
 
         private static int ResolveInitialConcurrency()
@@ -76,15 +96,23 @@ namespace FlareSolverrSharp.Utilities
                 if (!string.IsNullOrEmpty(env) && int.TryParse(env, out int val) && val > 0)
                     return val;
 
-                // 2. Check Jackett ServerConfig.json
+                // 2. Check Jackett ServerConfig.json (only re-read when file mtime changes)
                 var programData = Environment.GetEnvironmentVariable("ProgramData") ?? @"C:\ProgramData";
                 var configPath = Path.Combine(programData, "Jackett", "ServerConfig.json");
                 if (File.Exists(configPath))
                 {
+                    var writeUtc = File.GetLastWriteTimeUtc(configPath);
+                    if (writeUtc == _lastConfigWriteUtc)
+                    {
+                        return _cachedConfigConcurrency;
+                    }
+
                     var content = File.ReadAllText(configPath);
-                    var match = Regex.Match(content, @"""FlareSolverrMaxConcurrency""\s*:\s*(\d+)");
+                    var match = ConcurrencyRegex.Match(content);
                     if (match.Success && int.TryParse(match.Groups[1].Value, out int configVal) && configVal > 0)
                     {
+                        _lastConfigWriteUtc = writeUtc;
+                        _cachedConfigConcurrency = configVal;
                         return configVal;
                     }
                 }
@@ -100,14 +128,16 @@ namespace FlareSolverrSharp.Utilities
         public async Task LockAsync<T>(Func<T> worker)
             where T : Task
         {
-            await _semaphore.WaitAsync();
+            // Capture current semaphore instance so resizing mid-flight never releases on a different semaphore
+            var semaphore = _semaphore;
+            await semaphore.WaitAsync();
             try
             {
                 await worker();
             }
             finally
             {
-                _semaphore.Release();
+                semaphore.Release();
             }
         }
     }
