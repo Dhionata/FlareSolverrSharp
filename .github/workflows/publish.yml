@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   publish:
+    if: github.repository == 'FlareSolverr/FlareSolverrSharp'
     name: build, pack & publish
     runs-on: ubuntu-latest
     permissions:
